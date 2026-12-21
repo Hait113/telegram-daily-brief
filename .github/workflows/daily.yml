@@ -1,0 +1,42 @@
+name: Daily Brief Bot
+
+on:
+  # Раскомментируй блок ниже, если хочешь запускать прямо по cron в GitHub Actions
+  # (время в UTC; пример ниже — 06:30 и 22:00 по UTC+7):
+  # schedule:
+  #   - cron: "30 23 * * *"  # 06:30 UTC+7 (утренний бриф на сегодня)
+  #   - cron: "0 15 * * *"   # 22:00 UTC+7 (вечерний бриф на завтра)
+  workflow_dispatch:
+    inputs:
+      test_date:
+        description: "Тестовая дата в формате ГГГГ-ММ-ДД (оставь пустым для автовыбора)"
+        required: false
+        default: ""
+
+concurrency:
+  group: morning-brief
+  cancel-in-progress: false
+
+jobs:
+  send-brief:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run daily brief
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TEST_DATE: ${{ github.event.inputs.test_date }}
+        run: python morning_brief.py
