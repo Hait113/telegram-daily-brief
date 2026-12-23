@@ -111,19 +111,46 @@ def calc_week_parity(target: date, ref_cfg: dict[str, str]) -> str:
     return "even" if ref_parity == "odd" else "odd"
 
 
+def format_daylight_line(sunrise_iso: str, sunset_iso: str) -> str:
+    if not sunrise_iso or not sunset_iso:
+        return ""
+    try:
+        sr = datetime.fromisoformat(sunrise_iso)
+        ss = datetime.fromisoformat(sunset_iso)
+        mins = max(0, int((ss - sr).total_seconds() // 60))
+        h, m = divmod(mins, 60)
+        return (
+            f"🌅 Рассвет <b>{sr.strftime('%H:%M')}</b>  •  "
+            f"Закат <b>{ss.strftime('%H:%M')}</b> ({h}ч {m:02d}м)"
+        )
+    except Exception:
+        return ""
+
+
+def format_temp_diff(diff: int, is_evening: bool) -> str:
+    ref_word = "сегодня" if is_evening else "вчера"
+    if abs(diff) <= 1:
+        return f"примерно как {ref_word}"
+    if diff > 0:
+        return f"на {diff}°C теплее, чем {ref_word}"
+    return f"на {abs(diff)}°C холоднее, чем {ref_word}"
+
+
 def fetch_weather(
     target: date, lat: float, lon: float, tz_name: str
 ) -> dict[str, Any] | None:
+    prev_day = target - timedelta(days=1)
     params = {
         "latitude": lat,
         "longitude": lon,
         "timezone": tz_name,
-        "start_date": target.isoformat(),
+        "start_date": prev_day.isoformat(),
         "end_date": target.isoformat(),
         "hourly": (
             "temperature_2m,apparent_temperature,"
             "precipitation_probability,weather_code,wind_speed_10m"
         ),
+        "daily": "sunrise,sunset",
         "wind_speed_unit": "ms",
     }
     try:
@@ -133,15 +160,21 @@ def fetch_weather(
             timeout=15,
         )
         resp.raise_for_status()
-        hourly = resp.json()["hourly"]
+        data = resp.json()
+        hourly = data["hourly"]
+        daily = data.get("daily", {})
 
-        def pick(key: str, hour: int) -> float:
+        def pick(key: str, hour: int, day_offset: int = 24) -> float:
             arr = hourly.get(key, [])
             if not arr:
                 return 0.0
-            val = arr[hour] if hour < len(arr) else arr[-1]
+            idx = day_offset + hour
+            if idx >= len(arr):
+                idx = hour if hour < len(arr) else len(arr) - 1
+            val = arr[idx]
             return float(val) if val is not None else 0.0
 
+        prev_t_day = round(pick("temperature_2m", 14, day_offset=0))
         t_morn = round(pick("temperature_2m", 8))
         t_day = round(pick("temperature_2m", 14))
         t_eve = round(pick("temperature_2m", 20))
@@ -150,22 +183,28 @@ def fetch_weather(
         f_day = round(pick("apparent_temperature", 14))
         f_eve = round(pick("apparent_temperature", 20))
 
+        offset = 24 if len(hourly.get("wind_speed_10m", [])) >= 48 else 0
         daytime_winds = [
-            v for v in hourly.get("wind_speed_10m", [])[7:22] if v is not None
+            v for v in hourly.get("wind_speed_10m", [])[offset + 7 : offset + 22] if v is not None
         ]
         daytime_precip = [
             v
-            for v in hourly.get("precipitation_probability", [])[7:22]
+            for v in hourly.get("precipitation_probability", [])[offset + 7 : offset + 22]
             if v is not None
         ]
         daytime_codes = [
-            v for v in hourly.get("weather_code", [])[8:21] if v is not None
+            v for v in hourly.get("weather_code", [])[offset + 8 : offset + 21] if v is not None
         ]
 
         wind_max = round(max(daytime_winds), 1) if daytime_winds else 0.0
         precip_max = int(max(daytime_precip)) if daytime_precip else 0
         main_code = max(daytime_codes) if daytime_codes else 0
         emoji, desc = WMO_WEATHER_RU.get(main_code, ("🌡", "Переменная погода"))
+
+        sunrises = daily.get("sunrise") or []
+        sunsets = daily.get("sunset") or []
+        sunrise_iso = sunrises[-1] if sunrises else ""
+        sunset_iso = sunsets[-1] if sunsets else ""
 
         return {
             "t_morn": t_morn,
@@ -174,6 +213,9 @@ def fetch_weather(
             "f_morn": f_morn,
             "f_day": f_day,
             "f_eve": f_eve,
+            "temp_diff": t_day - prev_t_day if len(hourly.get("temperature_2m", [])) >= 48 else None,
+            "sunrise": sunrise_iso,
+            "sunset": sunset_iso,
             "wind_max": wind_max,
             "precip_max": precip_max,
             "emoji": emoji,
@@ -319,13 +361,15 @@ def format_message(
 
     if weather:
         lines.append(f"{weather['emoji']} <b>{html.escape(city)} — {weather['desc']}</b>")
+        diff = weather.get("temp_diff")
+        diff_suffix = f" ({format_temp_diff(diff, is_evening)})" if diff is not None else ""
         lines.append(
             f"• Утро: <b>{format_temp(weather['t_morn'])}</b> "
             f"(ощущ. {format_temp(weather['f_morn'])})"
         )
         lines.append(
             f"• День: <b>{format_temp(weather['t_day'])}</b> "
-            f"(ощущ. {format_temp(weather['f_day'])})"
+            f"(ощущ. {format_temp(weather['f_day'])}){diff_suffix}"
         )
         lines.append(
             f"• Вечер: <b>{format_temp(weather['t_eve'])}</b> "
@@ -335,6 +379,9 @@ def format_message(
             f"💨 Ветер до <b>{weather['wind_max']} м/с</b>  •  "
             f"💧 Осадки: <b>{weather['precip_max']}%</b>"
         )
+        daylight = format_daylight_line(weather.get("sunrise", ""), weather.get("sunset", ""))
+        if daylight:
+            lines.append(daylight)
         lines.append(f"🧥 <i>{html.escape(build_weather_advice(weather))}</i>")
     else:
         lines.append("🌡 <i>Не удалось загрузить прогноз погоды (Open-Meteo недоступен).</i>")
